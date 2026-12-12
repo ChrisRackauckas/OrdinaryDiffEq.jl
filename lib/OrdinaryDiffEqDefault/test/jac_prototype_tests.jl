@@ -70,6 +70,46 @@ end
     end
 end
 
+@testset "Changing the Jacobian prototype when reusing sol.alg" begin
+    n = 501
+    tf = 0.04
+    tol = (; reltol = 1.0e-7, abstol = 1.0e-9)
+    decay!(du, u, p, t) = (@. du = -50 * u; nothing)
+    problem(J) = ODEProblem(
+        ODEFunction(decay!; jac_prototype = J, mass_matrix = 2I), ones(n), (0.0, tf)
+    )
+    J = spdiagm(0 => fill(-50.0, n))
+    csc = problem(J)
+    dense = problem(Matrix(J))
+    operator = problem(MatrixOperator(J))
+    fresh = DefaultImplicitODEAlgorithm(; autodiff = AutoFiniteDiff())
+    @testset "Preparing a default algorithm twice" begin
+        prepare(alg, prob) = prepare_alg(alg, prob.u0, prob.p, prob)
+        sparse_alg = prepare(fresh, csc)
+        @test sparse_alg.algs[5].linsolve isa SupernodalLUFactorization
+        for target in (dense, operator)
+            fallback = prepare(sparse_alg, target)
+            @test fallback.algs[5].linsolve === nothing
+            @test prepare(fallback, csc).algs[5].linsolve isa SupernodalLUFactorization
+        end
+    end
+    for (source, target, slot) in ((csc, dense, 6), (dense, csc, 5), (csc, operator, 6))
+        @testset "$(typeof(source.f.jac_prototype)) to $(typeof(target.f.jac_prototype))" begin
+            previous = solve(source, fresh; tol...)
+            @test successful_retcode(previous)
+            for alg in (fresh, previous.alg)
+                integrator = init(target, alg; tol...)
+                @test (integrator.alg.algs[5].linsolve isa SupernodalLUFactorization) == (slot == 5)
+                sol = solve!(integrator)
+                @test successful_retcode(sol)
+                @test sol.t[end] == tf
+                @test all(==(slot), sol.alg_choice)
+                @test maximum(abs, sol.u[end] .- exp(-1)) < 1.0e-6
+            end
+        end
+    end
+end
+
 @testset "Explicit automatic linear solver for large FBDF" begin
     n = 501
     tf = 0.04
@@ -153,6 +193,27 @@ end
     @test maximum(abs, sol.u[end] .- exp.(-rates .* 0.01 ./ 2)) < 1.0e-5
 end
 
+@testset "A globally coupled equation prevents column compression" begin
+    n = 2000
+    tf = 0.04
+    function coupled!(du, u, p, t)
+        @. du = -50 * u
+        du[1] += 25 * sum(u) / length(u)
+        return nothing
+    end
+    J = spdiagm(0 => ones(n)) + sparse(ones(Int, n), 1:n, ones(n), n, n)
+    f = ODEFunction(coupled!; jac_prototype = J, mass_matrix = 2I)
+    prob = ODEProblem(f, ones(n), (0.0, tf))
+    sol = solve(prob; reltol = 1.0e-7, abstol = 1.0e-9)
+    exact = fill(exp(-25 * tf), n)
+    exact[1] *= 1 + n * expm1(12.5 * tf / n)
+    @test successful_retcode(sol)
+    @test sol.t[end] == tf
+    @test maximum(abs, sol.u[end] .- exact) < 1.0e-6
+    @test unique(sol.alg_choice) == [6]
+    @test sol.stats.nf < n
+end
+
 @testset "Large sparse Jacobian with separated time scales" begin
     n = 501
     function rhs!(du, u, rate, t)
@@ -177,6 +238,9 @@ end
             @test sol.retcode == ReturnCode.Success
             @test sol.t[end] == 1.0
             @test endpoint_error < 1.0e-7
+            if options.adaptive
+                @test sol.stats.naccept + sol.stats.nreject <= 30
+            end
         end
     end
 end

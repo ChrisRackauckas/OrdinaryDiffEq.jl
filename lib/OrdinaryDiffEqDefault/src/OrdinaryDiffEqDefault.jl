@@ -14,7 +14,7 @@ import DiffEqBase
 import LinearSolve
 using EnumX: EnumX
 using LinearAlgebra: UniformScaling
-using SparseArrays: SparseMatrixCSC
+using SparseArrays: SparseMatrixCSC, nnz, nzrange, rowvals
 
 import SciMLBase
 

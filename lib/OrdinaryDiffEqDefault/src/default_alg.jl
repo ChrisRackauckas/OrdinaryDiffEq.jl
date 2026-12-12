@@ -46,7 +46,9 @@ matrix selects `FBDF` with `SupernodalLUFactorization(; matching = true)` when
 available for the scalar type. Otherwise, including for a linear-operator RHS, the
 default is GMRES. For generated Jacobians, a supplied `colorvec` or explicit
 `autodiff = AutoSparse(...)` selects GMRES because the mass-matrix shift can add
-entries that invalidate the supplied pattern or coloring. With a `jvp` callback and
+entries that invalidate the supplied pattern or coloring. GMRES also avoids
+generating a Jacobian when a full row in the shifted sparsity pattern forces
+one color per column. With a `jvp` callback and
 no `jac` callback, the default uses matrix-free GMRES with the supplied
 Jacobian–vector product. Set `concrete_jac = false` to select the matrix-free route
 with the default linear solver. For in-place problems, an explicit `linsolve` takes
@@ -210,12 +212,33 @@ function has_sparse_jacobian_storage(f, explicit_sparse_ad)
         f.mass_matrix isa UniformScaling
 end
 
+# The mass-matrix shift inserts the diagonal before coloring. A row containing
+# every off-diagonal entry then forces a different color for every column.
+function has_fully_coupled_row(S::SparseMatrixCSC)
+    n = size(S, 2)
+    nnz(S) < n - 1 && return false
+    counts = zeros(Int, size(S, 1))
+    rows = rowvals(S)
+    for j in axes(S, 2), k in nzrange(S, j)
+        i = rows[k]
+        i == j && continue
+        counts[i] += 1
+        counts[i] == n - 1 && return true
+    end
+    return false
+end
+
 function default_sparse_linsolve(u0, prob, concrete_jac)
     isdefined(LinearSolve, :SupernodalLUFactorization) || return nothing
     f = prob.f
     # For linear ODEFunctions, build_J_W takes the Jacobian from the RHS operator
     # rather than from the prototype.
     f isa ODEFunction && SciMLBase.islinear(f.f) && return nothing
+
+    if !SciMLBase.has_jac(f) && f.sparsity isa SparseMatrixCSC &&
+            has_fully_coupled_row(f.sparsity)
+        return nothing
+    end
 
     T = SciMLBase.value(eltype(u0))
     J = SciMLBase.value(eltype(f.jac_prototype))
@@ -227,7 +250,10 @@ function default_sparse_linsolve(u0, prob, concrete_jac)
         Time = SciMLBase.value(eltype(prob.tspan))
         promote_type(J, M, Time) === T || return nothing
     end
-    return LinearSolve.SupernodalLUFactorization(; matching = true)
+    # Older versions reuse value-dependent matching and scaling even when
+    # a timestep change makes them inaccurate (LinearSolve.jl#1317).
+    reuse_symbolic = Base.pkgversion(LinearSolve) >= v"5.17.6"
+    return LinearSolve.SupernodalLUFactorization(; matching = true, reuse_symbolic)
 end
 
 function stiffchoice(reltol, len, f, fbdf, explicit_sparse_ad)
@@ -310,7 +336,9 @@ Above 500 states, a CPU CSC Jacobian prototype with an identity or scalar mass
 matrix selects sparse LU for `FBDF`; a linear RHS operator uses GMRES by default.
 For large CSC systems with generated Jacobians, a supplied `colorvec` or explicit
 `autodiff = AutoSparse(...)` selects GMRES because the mass-matrix shift can add
-entries that invalidate the supplied pattern or coloring. With a `jvp` callback
+entries that invalidate the supplied pattern or coloring. GMRES also avoids
+generating a Jacobian when a full row in the shifted sparsity pattern forces
+one color per column. With a `jvp` callback
 and no `jac` callback, the default uses matrix-free GMRES with the supplied
 Jacobian–vector product. An explicit `linsolve` takes precedence for in-place
 problems. Passing `linsolve = nothing` lets each stiff method select its own
